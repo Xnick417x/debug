@@ -1,0 +1,155 @@
+name: debug
+
+# Manual debug APK build: no tests, lint or release signing.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag, or full commit SHA to build'
+        required: true
+        type: string
+      flavor:
+        description: 'full (with RAR) or foss (no UnRAR)'
+        type: choice
+        default: full
+        options: [full, foss]
+      abi:
+        description: 'Native ABI (arm64-v8a for phones, x86_64 for emulators)'
+        type: choice
+        default: arm64-v8a
+        options: [arm64-v8a, armeabi-v7a, x86_64]
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_NDK_VERSION: '29.0.14206865'
+  CARGO_NDK_VERSION: '4.1.2'
+  FLAVOR: ${{ inputs.flavor }}
+  ABI: ${{ inputs.abi }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-${{ inputs.source_ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug:
+    name: debug APK (${{ inputs.flavor }}, ${{ inputs.abi }})
+    if: github.repository == 'Xnick417x/debug'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check the secrets are set
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.PRIVATE_READ_TOKEN }}
+          KEYSTORE: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          APK_PASSWORD: ${{ secrets.DEBUG_APK_PASSWORD }}
+        run: |
+          bad=0
+          for s in READ_TOKEN KEYSTORE APK_PASSWORD; do
+            if [ -z "${!s}" ]; then echo "::error::Missing secret for $s"; bad=1; fi
+          done
+          exit $bad
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Xnick417x/hatchzip-android-dev
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.PRIVATE_READ_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: android-debug-${{ inputs.abi }}-${{ inputs.flavor }}
+          cache-on-failure: true
+
+      - name: Find the app folder
+        shell: bash
+        run: |
+          if [ -d android/Hatch ]; then echo 'APP=android/Hatch'; else echo 'APP=android'; fi >> "$GITHUB_ENV"
+
+      - name: Resolve Android SDK path
+        id: paths
+        shell: bash
+        run: echo "android_home=${ANDROID_HOME}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cargo/bin/cargo-ndk*
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Cache Android NDK and SDK platform
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ${{ steps.paths.outputs.android_home }}/ndk/29.0.14206865
+            ${{ steps.paths.outputs.android_home }}/platforms/android-37
+            ${{ steps.paths.outputs.android_home }}/build-tools/36.0.0
+          key: android-sdk-37-bt36-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ runner.os }}
+
+      - name: Rust target, cargo-ndk, and Android NDK
+        shell: bash
+        run: |
+          set -eu
+          case "$ABI" in
+            arm64-v8a) target=aarch64-linux-android ;;
+            armeabi-v7a) target=armv7-linux-androideabi ;;
+            x86_64) target=x86_64-linux-android ;;
+          esac
+          rustup target add "$target"
+          if [[ ! -x "$HOME/.cargo/bin/cargo-ndk" ]]; then
+            cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          if [[ ! -d "$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" ]]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${ANDROID_NDK_VERSION}" > /dev/null
+          fi
+
+      # The same key every run, so a new build installs over the last one.
+      - name: Debug signing key
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p ~/.android
+          printf '%s' "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
+
+      - name: Build debug APK
+        working-directory: ${{ env.APP }}
+        shell: bash
+        run: |
+          set -eu
+          if [[ "$FLAVOR" == full ]]; then task=assembleFullDebug; rar=true; else task=assembleFossDebug; rar=false; fi
+          ./gradlew --no-configuration-cache --build-cache "$task" "-Phatchzip.rar=$rar" "-Phatchzip.abis=$ABI"
+
+      - name: Encrypt the APK
+        id: apk
+        shell: bash
+        env:
+          APK_PASSWORD: ${{ secrets.DEBUG_APK_PASSWORD }}
+        run: |
+          set -eu
+          name="Hatch-debug-${FLAVOR}-$(git rev-parse --short=7 HEAD)"
+          mkdir -p out
+          cp "$(ls "$APP/app/build/outputs/apk/$FLAVOR/debug/"*.apk | head -1)" "$name.apk"
+          7z a -t7z -mx=1 -mhe=on -p"$APK_PASSWORD" "out/$name.7z" "$name.apk" > /dev/null
+          # A wrong password must fail, or the file isn't really encrypted.
+          if 7z t -pwrong "out/$name.7z" > /dev/null 2>&1; then echo "::error::APK is not encrypted"; exit 1; fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: out/*.7z
+          retention-days: 7
